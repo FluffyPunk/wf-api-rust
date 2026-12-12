@@ -5,6 +5,15 @@ edition = "2024"
 license = "MIT"
 description = "Reads the Warframe API auth token from the running game and downloads the inventory; CLI and loopback HTTP endpoint."
 
+[features]
+default = ["cli"]
+cli = ["dep:aes", "dep:cbc"]
+
+[[bin]]
+name = "wf-api-rust"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [profile.release]
 opt-level = "z"
 lto = true
@@ -13,8 +22,10 @@ panic = "abort"
 strip = true
 
 [dependencies]
-aes = "0.9.4"
-cbc = { version = "0.2.1", features = ["alloc"] }
+# CLI only (the AlecaFrame-format output file): a library user turns off
+# default features to skip them.
+aes = { version = "0.9.4", optional = true }
+cbc = { version = "0.2.1", features = ["alloc"], optional = true }
 memchr = "2.8.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "json"] }
 serde_json = "1.0.154"
