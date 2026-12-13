@@ -12,6 +12,12 @@
 //!   first request is reused; when it stops yielding an inventory (the game
 //!   logged in again) memory is scanned again.
 //! - `/health`: `{"game_running": bool}`, cheap, no memory scan.
+//! - `/log?after=N`: the game's log lines as it writes them (its
+//!   `OutputDebugString` output, see `debug_log`), live where EE.log arrives
+//!   ~10 s late. `{"next": N, "missed": bool, "lines": [...]}`: pass `next`
+//!   back as `after` to get only newer lines; `missed` means lines between
+//!   were dropped (the reader fell behind, or the server restarted). Windows
+//!   build only; elsewhere, or when DebugView already listens, it answers 503.
 //!
 //! Errors are JSON `{"error": "...", "code": <CLI exit code>}`.
 //!
@@ -21,10 +27,14 @@
 //! at a time, which also keeps two memory scans from running at once.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::time::Duration;
 
 use wf_api_rust::{ApiError, Authz};
+
+use crate::debug_log::{self, DebugLog};
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8742";
 
@@ -34,19 +44,40 @@ const MAX_HEAD: usize = 8 * 1024;
 pub fn run(addr: SocketAddr) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let local = listener.local_addr()?;
-    println!("Serving on http://{local}  (GET /inventory, GET /health)");
+    println!("Serving on http://{local}  (GET /inventory, GET /health, GET /log)");
     if !local.ip().is_loopback() {
         println!("Warning: bound to a non-loopback address; anyone who can reach it can read the inventory.");
     }
 
-    let mut authz = None;
+    let mut state = State::new(debug_log::start());
+    if let Err(why) = &state.log {
+        println!("/log is off: {why}");
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        if let Err(e) = handle(stream, local, &mut authz) {
+        if let Err(e) = handle(stream, local, &mut state) {
             eprintln!("connection error: {e}");
         }
     }
     Ok(())
+}
+
+/// What outlives a request.
+struct State {
+    /// The last auth string that yielded an inventory.
+    authz: Option<Authz>,
+    log: Result<Arc<DebugLog>, String>,
+    /// Which senders of debug strings are the game: finding out scans every
+    /// process, so each pid is looked up once. A new pid looks the game up
+    /// again, which also notices a restarted game.
+    game_pid: Option<u32>,
+    other_pids: HashSet<u32>,
+}
+
+impl State {
+    fn new(log: Result<Arc<DebugLog>, String>) -> Self {
+        Self { authz: None, log, game_pid: None, other_pids: HashSet::new() }
+    }
 }
 
 struct Response {
@@ -73,11 +104,11 @@ impl Response {
     }
 }
 
-fn handle(mut stream: TcpStream, local: SocketAddr, authz: &mut Option<Authz>) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, local: SocketAddr, state: &mut State) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let response = match read_head(&stream) {
-        Ok(head) => route(&head, local, authz),
+        Ok(head) => route(&head, local, state),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Response::error("400 Bad Request", &e.to_string(), 0),
         Err(e) => return Err(e),
     };
@@ -94,6 +125,7 @@ fn handle(mut stream: TcpStream, local: SocketAddr, authz: &mut Option<Authz>) -
 struct Head {
     method: String,
     path: String,
+    query: String,
     host: Option<String>,
 }
 
@@ -108,7 +140,8 @@ fn read_head(stream: &TcpStream) -> std::io::Result<Head> {
         return Err(bad("malformed request line"));
     };
     let method = method.to_string();
-    let path = target.split('?').next().unwrap_or("").to_string();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = (path.to_string(), query.to_string());
 
     let mut host = None;
     loop {
@@ -126,10 +159,10 @@ fn read_head(stream: &TcpStream) -> std::io::Result<Head> {
             host = Some(value.trim().to_string());
         }
     }
-    Ok(Head { method, path, host })
+    Ok(Head { method, path, query, host })
 }
 
-fn route(head: &Head, local: SocketAddr, authz: &mut Option<Authz>) -> Response {
+fn route(head: &Head, local: SocketAddr, state: &mut State) -> Response {
     if !head.host.as_deref().is_some_and(|h| host_allowed(h, local.ip())) {
         return Response::error("421 Misdirected Request", "Host header must name this machine's loopback address", 0);
     }
@@ -137,7 +170,7 @@ fn route(head: &Head, local: SocketAddr, authz: &mut Option<Authz>) -> Response 
         return Response::error("405 Method Not Allowed", "only GET is supported", 0);
     }
     match head.path.as_str() {
-        "/inventory" => match inventory(authz) {
+        "/inventory" => match inventory(&mut state.authz) {
             Ok(text) => Response::json("200 OK", text),
             Err(e) => Response::from_api_error(&e),
         },
@@ -145,8 +178,43 @@ fn route(head: &Head, local: SocketAddr, authz: &mut Option<Authz>) -> Response 
             "200 OK",
             serde_json::json!({ "game_running": wf_api_rust::game_pid().is_some() }).to_string(),
         ),
-        _ => Response::error("404 Not Found", "unknown path; try /inventory or /health", 0),
+        "/log" => match query_param(&head.query, "after").map(str::parse::<u64>) {
+            None => game_log(state, 0),
+            Some(Ok(after)) => game_log(state, after),
+            Some(Err(_)) => Response::error("400 Bad Request", "`after` must be a number from `next`", 0),
+        },
+        _ => Response::error("404 Not Found", "unknown path; try /inventory, /health or /log", 0),
     }
+}
+
+fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// The game's debug strings after `after`, without other processes' ones.
+fn game_log(state: &mut State, after: u64) -> Response {
+    let log = match &state.log {
+        Ok(log) => log,
+        Err(why) => return Response::error("503 Service Unavailable", why, 0),
+    };
+    let page = log.since(after);
+    let unknown = |pid: &u32| Some(*pid) != state.game_pid && !state.other_pids.contains(pid);
+    if page.entries.iter().any(|(pid, _)| unknown(pid)) {
+        let found = wf_api_rust::game_pid();
+        if found != state.game_pid {
+            // A pid can be reused once its process exits.
+            state.other_pids.clear();
+            state.game_pid = found;
+        }
+        state.other_pids.extend(page.entries.iter().map(|(pid, _)| *pid).filter(|pid| Some(*pid) != found));
+    }
+    let lines: Vec<&str> = page
+        .entries
+        .iter()
+        .filter(|(pid, _)| Some(*pid) == state.game_pid)
+        .map(|(_, text)| text.trim_end_matches(['\r', '\n']))
+        .collect();
+    Response::json("200 OK", serde_json::json!({ "next": page.next, "missed": page.missed, "lines": lines }).to_string())
 }
 
 /// Whether the `Host` header names loopback or the IP the server is bound to.
@@ -212,6 +280,24 @@ mod tests {
         assert!(!looks_like_inventory("not json"));
     }
 
+    #[test]
+    fn log_returns_only_the_games_lines() {
+        let log = Arc::new(DebugLog::default());
+        let mut state = State::new(Ok(log.clone()));
+        // Pretend the game was already found, so no process scan runs.
+        state.game_pid = Some(7);
+        state.other_pids.insert(9);
+        log.push(7, "12.3 Sys [Info]: hello\r\n".into());
+        log.push(9, "launcher noise".into());
+        let body = game_log(&mut state, 0).body;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["lines"], serde_json::json!(["12.3 Sys [Info]: hello"]));
+        assert_eq!(v["next"], 2);
+        assert_eq!(v["missed"], false);
+        assert_eq!(query_param("a=1&after=42", "after"), Some("42"));
+        assert_eq!(query_param("afterx=1", "after"), None);
+    }
+
     fn request(addr: SocketAddr, raw: &str) -> String {
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(raw.as_bytes()).unwrap();
@@ -225,9 +311,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let local = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let mut authz = None;
-            for stream in listener.incoming().take(4) {
-                let _ = handle(stream.unwrap(), local, &mut authz);
+            let mut state = State::new(Err("off in tests".into()));
+            for stream in listener.incoming().take(6) {
+                let _ = handle(stream.unwrap(), local, &mut state);
             }
         });
 
@@ -243,5 +329,11 @@ mod tests {
 
         let missing = request(local, &format!("GET /nope HTTP/1.1\r\nHost: {local}\r\n\r\n"));
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+        let off = request(local, &format!("GET /log HTTP/1.1\r\nHost: {local}\r\n\r\n"));
+        assert!(off.starts_with("HTTP/1.1 503") && off.contains("off in tests"), "{off}");
+
+        let bad = request(local, &format!("GET /log?after=x HTTP/1.1\r\nHost: {local}\r\n\r\n"));
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
     }
 }

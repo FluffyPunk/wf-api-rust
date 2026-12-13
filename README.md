@@ -19,6 +19,14 @@ Errors are `{"error": "...", "code": N}`, where `N` is the CLI exit code
 5 request failed, 6 invalid response). Only `Host: localhost`/loopback (or the bound
 IP) is accepted, so web pages can't read it through DNS rebinding.
 
+`GET /log?after=N` streams the game's log lines live (EE.log itself reaches the disk
+~10 s late): the Windows build listens to the game's `OutputDebugString` output, as
+DebugView does. It answers `{"next": N, "missed": bool, "lines": [...]}`; poll again
+with `after=<next>` for newer lines. `missed` means some were dropped (more than
+10 000 behind, or the server restarted). Only the game's own lines are returned.
+On Linux builds, and when another debug-output listener such as DebugView is
+running, it answers 503 (on Linux, use `PROTON_LOG=1` instead).
+
 On Linux, reading game memory needs `sudo setcap cap_sys_ptrace+ep wf-api-rust` or
 `kernel.yama.ptrace_scope=0`.
 

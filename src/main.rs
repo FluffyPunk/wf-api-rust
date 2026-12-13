@@ -6,6 +6,7 @@ use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
 use wf_api_rust::ApiError;
 
+mod debug_log;
 mod server;
 
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
@@ -14,7 +15,7 @@ static KEY: [u8; 16] = [76, 69, 79, 45, 65, 76, 69, 67, 9, 69, 79, 45, 65, 76, 6
 static IV: [u8; 16] = [49, 50, 70, 71, 66, 51, 54, 45, 76, 69, 51, 45, 113, 61, 57, 0];
 
 const USAGE: &str = "usage: wf-api-rust            save inventory.json & lastData.dat in the working directory
-       wf-api-rust serve [ADDR]  serve GET /inventory and /health over HTTP (default 127.0.0.1:8742)";
+       wf-api-rust serve [ADDR]  serve GET /inventory, /health and /log over HTTP (default 127.0.0.1:8742)";
 
 fn pause() {
     #[cfg(windows)]
